@@ -1,6 +1,6 @@
 # GoReleaser config for the cortext.go module.
 # Library-only: no binaries. Releases tag the module for go get / pkg.go.dev
-# and publish a checksummed source archive (includes native/ + model chunks).
+# and publish a checksummed source archive.
 version: 2
 
 project_name: cortext.go
@@ -54,7 +54,7 @@ release:
     Pure-Go Cortext bindings (`CGO_ENABLED=0`) for the Cortext engine.
 
     ```bash
-    go get github.com/augmem/cortext.go/v2@v{{ .Version }}
+    go get github.com/augmem/cortext.go/v3@v{{ .Version }}
     ```
 
     Natives and model shards come from the matching augmem/cortext.cpp release
@@ -63,7 +63,7 @@ release:
   footer: |
     Bundled Cortext C ABI version is reported by `cortext.Version()`.
 
-    Full module docs: https://pkg.go.dev/github.com/augmem/cortext.go/v2@v{{ .Version }}
+    Full module docs: https://pkg.go.dev/github.com/augmem/cortext.go/v3@v{{ .Version }}
 
 snapshot:
   version_template: "{{ incpatch .Version }}-next"

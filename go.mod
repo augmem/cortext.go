@@ -1,4 +1,4 @@
-module github.com/augmem/cortext.go/v2
+module github.com/augmem/cortext.go/v3
 
 go 1.22
 

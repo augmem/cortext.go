@@ -29,10 +29,10 @@ func TestEnsureAssetsFromRelease(t *testing.T) {
 		t.Skip("skipping network asset download in short mode")
 	}
 	ResetLibraryForTest()
-	t.Setenv("CORTEXT_ASSETS_DIR", "")
 	t.Setenv("CORTEXT_LIBRARY_PATH", "")
-	cache := t.TempDir()
-	t.Setenv("CORTEXT_ASSET_CACHE_DIR", cache)
+	if os.Getenv("CORTEXT_ASSETS_DIR") == "" && os.Getenv("CORTEXT_ASSET_CACHE_DIR") == "" {
+		t.Setenv("CORTEXT_ASSET_CACHE_DIR", t.TempDir())
+	}
 
 	root, err := EnsureAssets()
 	if err != nil {
@@ -59,10 +59,10 @@ func TestLoadLibraryAndVersion(t *testing.T) {
 	}
 	ResetLibraryForTest()
 	defer ResetLibraryForTest()
-	t.Setenv("CORTEXT_ASSETS_DIR", "")
 	t.Setenv("CORTEXT_LIBRARY_PATH", "")
-	cache := t.TempDir()
-	t.Setenv("CORTEXT_ASSET_CACHE_DIR", cache)
+	if os.Getenv("CORTEXT_ASSETS_DIR") == "" && os.Getenv("CORTEXT_ASSET_CACHE_DIR") == "" {
+		t.Setenv("CORTEXT_ASSET_CACHE_DIR", t.TempDir())
+	}
 
 	if err := LoadLibrary(); err != nil {
 		t.Fatalf("LoadLibrary: %v", err)
@@ -106,7 +106,7 @@ func TestMakeNativeMediaPreservesArbitraryBinaryAndMIME(t *testing.T) {
 	if string(got) != string(data) {
 		t.Fatalf("native media data = %x, want %x", got, data)
 	}
-	if native.MimeType == nil || goStringFromC(uintptr(unsafe.Pointer(native.MimeType))) != "application/octet-stream" {
+	if native.MimeType == nil || goStringFromC(native.MimeType) != "application/octet-stream" {
 		t.Fatalf("native media MIME type was not preserved")
 	}
 	runtime.KeepAlive(keep)
@@ -123,7 +123,7 @@ func TestRegisterOptionalProcessTextMedia(t *testing.T) {
 		t.Fatal("missing optional symbol left a callable function")
 	}
 
-	fn := func(uintptr, string, string, *nativeMedia, *nativeProcessOptions) uintptr { return 0 }
+	fn := func(uintptr, string, string, *nativeMedia, *nativeProcessOptions) *byte { return nil }
 	if !registerOptionalProcessTextMedia(func() { fnProcessTextMediaOpts = fn }) {
 		t.Fatal("available optional symbol was reported as unavailable")
 	}
@@ -162,15 +162,31 @@ func TestConfigFieldsDistinguishOmittedAndExplicitZero(t *testing.T) {
 	}
 }
 
+func TestModelCacheDirMemoryUsesUserCache(t *testing.T) {
+	t.Setenv("CORTEXT_MODEL_CACHE_DIR", "")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	cwdCache := filepath.Join(cwd, ".cortext-assets")
+	dir, err := modelCacheDir(":memory:")
+	if err != nil {
+		t.Fatalf("modelCacheDir(:memory:): %v", err)
+	}
+	if dir == cwdCache {
+		t.Fatalf("modelCacheDir(:memory:) polluted cwd: %s", dir)
+	}
+}
+
 func TestMaterializeModelFromReleaseChunks(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping network asset download in short mode")
 	}
 	ResetLibraryForTest()
-	t.Setenv("CORTEXT_ASSETS_DIR", "")
 	t.Setenv("CORTEXT_LIBRARY_PATH", "")
-	assetCache := t.TempDir()
-	t.Setenv("CORTEXT_ASSET_CACHE_DIR", assetCache)
+	if os.Getenv("CORTEXT_ASSETS_DIR") == "" && os.Getenv("CORTEXT_ASSET_CACHE_DIR") == "" {
+		t.Setenv("CORTEXT_ASSET_CACHE_DIR", t.TempDir())
+	}
 
 	cache := t.TempDir()
 	t.Setenv("CORTEXT_MODEL_CACHE_DIR", cache)
@@ -183,20 +199,57 @@ func TestMaterializeModelFromReleaseChunks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MaterializeModel: %v", err)
 	}
+	const (
+		wantModelSize  int64 = 309855456
+		wantModelSHA         = "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"
+		wantMmprojSize int64 = 554821056
+		wantMmprojSHA        = "0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8"
+	)
+
 	st, err := os.Stat(model)
 	if err != nil {
 		t.Fatalf("stat model: %v", err)
 	}
-	if st.Size() < 100_000_000 {
-		t.Fatalf("model size unexpectedly small: %d", st.Size())
+	if st.Size() != wantModelSize {
+		t.Fatalf("model size = %d, want %d", st.Size(), wantModelSize)
 	}
 	sum, err := sha256File(model)
 	if err != nil {
 		t.Fatalf("hash model: %v", err)
 	}
-	want := "bf4c49954eccc65183f1a97e44606e86c7ee5a4fea500457124b687a3ec97898"
-	if sum != want {
-		t.Fatalf("model sha256 %s, want %s", sum, want)
+	if sum != wantModelSHA {
+		t.Fatalf("model sha256 %s, want %s", sum, wantModelSHA)
+	}
+
+	mmproj := filepath.Join(filepath.Dir(model), "mmproj-embeddinggemma-2-Q8_0.gguf")
+	mmprojStat, err := os.Stat(mmproj)
+	if err != nil {
+		t.Fatalf("stat mmproj: %v", err)
+	}
+	if mmprojStat.Size() != wantMmprojSize {
+		t.Fatalf("mmproj size = %d, want %d", mmprojStat.Size(), wantMmprojSize)
+	}
+	mmprojSum, err := sha256File(mmproj)
+	if err != nil {
+		t.Fatalf("hash mmproj: %v", err)
+	}
+	if mmprojSum != wantMmprojSHA {
+		t.Fatalf("mmproj sha256 %s, want %s", mmprojSum, wantMmprojSHA)
+	}
+
+	// Verify cachedMaterialized checks both files exist.
+	absCache, err := filepath.Abs(cache)
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	if _, ok := cachedMaterialized(absCache); !ok {
+		t.Fatal("cachedMaterialized returned false when both files exist")
+	}
+	if err := os.Remove(mmproj); err != nil {
+		t.Fatalf("remove mmproj: %v", err)
+	}
+	if _, ok := cachedMaterialized(absCache); ok {
+		t.Fatal("cachedMaterialized returned true after mmproj was removed")
 	}
 }
 
@@ -206,11 +259,13 @@ func TestNewProcessEmbed(t *testing.T) {
 	}
 	ResetLibraryForTest()
 	defer ResetLibraryForTest()
-	t.Setenv("CORTEXT_ASSETS_DIR", "")
 	t.Setenv("CORTEXT_LIBRARY_PATH", "")
-	t.Setenv("CORTEXT_AIST_MODEL_PATH", "")
-	cache := t.TempDir()
-	t.Setenv("CORTEXT_ASSET_CACHE_DIR", cache)
+	t.Setenv("CORTEXT_GEMMA2_MODEL_PATH", "")
+	t.Setenv("CORTEXT_GEMMA2_MMPROJ_PATH", "")
+	t.Setenv("CORTEXT_MODEL_DIR", "")
+	if os.Getenv("CORTEXT_ASSETS_DIR") == "" && os.Getenv("CORTEXT_ASSET_CACHE_DIR") == "" {
+		t.Setenv("CORTEXT_ASSET_CACHE_DIR", t.TempDir())
+	}
 
 	if err := LoadLibrary(); err != nil {
 		t.Fatalf("LoadLibrary: %v", err)
@@ -220,13 +275,17 @@ func TestNewProcessEmbed(t *testing.T) {
 		t.Fatalf("options layout %d bytes drops retention on %s", n.StructSize, Version())
 	}
 	filtered, err := New(":memory:", &Config{SignalFilterText: Ptr(false)})
-	if nativeIsEngineV5() {
-		if err != nil {
-			t.Fatalf("engine v5 rejected Config.SignalFilterText: %v", err)
-		}
-		filtered.Close()
-	} else if err == nil {
-		t.Fatal("pre-v5 native accepted a shifted Config field")
+	if err != nil {
+		t.Fatalf("v3 engine rejected Config.SignalFilterText: %v", err)
+	}
+	filtered.Close()
+
+	// New must restore caller env after auto-materialization.
+	if got := os.Getenv("CORTEXT_GEMMA2_MODEL_PATH"); got != "" {
+		t.Fatalf("CORTEXT_GEMMA2_MODEL_PATH leaked after New: %q", got)
+	}
+	if got := os.Getenv("CORTEXT_GEMMA2_MMPROJ_PATH"); got != "" {
+		t.Fatalf("CORTEXT_GEMMA2_MMPROJ_PATH leaked after New: %q", got)
 	}
 
 	engine, err := New(":memory:", nil)
@@ -249,8 +308,8 @@ func TestNewProcessEmbed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmbedText: %v", err)
 	}
-	if len(embedding) == 0 {
-		t.Fatal("empty embedding")
+	if len(embedding) != 512 {
+		t.Fatalf("embedding dim = %d, want 512", len(embedding))
 	}
 	t.Logf("embedding dim: %d", len(embedding))
 
@@ -329,6 +388,9 @@ func TestMixedMemoryContentMimetypes(t *testing.T) {
 }
 
 func TestProcessOptionsCarryTheEvidenceBudget(t *testing.T) {
+	if testing.Short() && os.Getenv("CORTEXT_ASSETS_DIR") == "" && os.Getenv("CORTEXT_LIBRARY_PATH") == "" {
+		t.Skip("skipping network asset download in short mode")
+	}
 	ResetLibraryForTest()
 	if err := LoadLibrary(); err != nil {
 		t.Skipf("LoadLibrary: %v", err)
@@ -365,7 +427,9 @@ func TestEvidenceBudgetBoundsStandingAndRetrieved(t *testing.T) {
 	}
 	defer engine.Close()
 	durable := &ProcessOptions{Retention: RetentionDurable}
-	if _, err := engine.ProcessTextWithOptions("Always answer with the departure pier.", "chat/rules", durable); err != nil {
+	if _, err := engine.ProcessTextWithOptions(
+		"From now on, always respond in concise bullet points and include exact version numbers when I ask about software libraries.",
+		"chat/rules", durable); err != nil {
 		t.Fatalf("ProcessText: %v", err)
 	}
 	for i := 0; i < 6; i++ {

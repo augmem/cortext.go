@@ -8,8 +8,7 @@
 .cortext-assets/
 
 # Reassembled full GGUF (if materialize is used)
-**/AIST-87M-GGUF/AIST-87M_q8_0.gguf
-**/AIST-87M-GGUF/AIST-87M_q5_1.gguf
+**/embeddinggemma-2-GGUF/*.gguf
 
 # Go
 *.test

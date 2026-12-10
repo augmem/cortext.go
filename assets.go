@@ -33,10 +33,9 @@ var (
 //
 // Layout after unpack:
 //
-//	native/<platform-tag>/libcortext.*
-//	models/manifest.json
-//	models/AIST-87M-GGUF/chunks/…
-//	models/mdbr-leaf-ir/vocab.txt
+//	native/<platform-tag>/libcortext.*   (linux-aarch64, linux-x86_64, macos-aarch64, macos-x86_64, windows-x86_64)
+//	models/manifest.json                 (schema augmem.cortext.models.v2)
+//	models/embeddinggemma-2-GGUF/chunks/…
 //
 // Resolution order for the asset root:
 //  1. CORTEXT_ASSETS_DIR (pre-unpacked tree)
@@ -222,8 +221,8 @@ func validateAssetsRoot(root string) error {
 	if st, err := os.Stat(lib); err != nil || st.IsDir() {
 		return fmt.Errorf("missing native library for %s at %s", tag, lib)
 	}
-	// models/ is optional for embed-on natives, but the release tarball always
-	// includes it; require it so MaterializeModel can fall back when needed.
+	// v3 release natives do not embed weights; require models/manifest.json so
+	// MaterializeModel can assemble EmbeddingGemma-2 and its mmproj projector.
 	modelManifest := filepath.Join(root, "models", "manifest.json")
 	if st, err := os.Stat(modelManifest); err != nil || st.IsDir() {
 		return fmt.Errorf("missing models/manifest.json under %s", root)

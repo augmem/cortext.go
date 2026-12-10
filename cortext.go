@@ -10,22 +10,20 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync"
 	"time"
 	"unsafe"
 )
 
 // Config overrides native defaults. Nil fields retain their native defaults.
 type Config struct {
-	Focus                  *float64
-	Sensitivity            *float64
-	Stability              *float64
-	AffectInterrupt        *bool
-	AffectRetrieval        *bool
-	ReinforcementEnabled   *bool
-	SequentialEdgesEnabled *bool
-	SignalFilterAudio      *bool
-	SignalFilterImage      *bool
-	SignalFilterText       *bool
+	Focus             *float64
+	Sensitivity       *float64
+	Stability         *float64
+	AffectInterrupt   *bool
+	SignalFilterAudio *bool
+	SignalFilterImage *bool
+	SignalFilterText  *bool
 }
 
 // Ptr returns a pointer to value for optional Config fields.
@@ -112,14 +110,19 @@ func LastError() string {
 // cfg may be nil for all native defaults.
 //
 // The native library is loaded via EnsureAssets (augmem/cortext.cpp release
-// tarball). Release natives embed AIST and assemble it on first create.
-// Set CORTEXT_AIST_MODEL_PATH only to force a specific external GGUF file.
-// Engines from v5 on also require the late-interaction reranker
-// (AIST-87M-LI.gguf) whenever AIST resolves: it is found through
-// CORTEXT_LI_MODEL_PATH, beside the AIST file, or linked into the library, and
-// New fails if none resolves.
+// tarball). Release natives from v3.0.0 on do not embed weights and require
+// EmbeddingGemma-2 Q8_0 (embeddinggemma-2-Q8_0.gguf) plus its sibling
+// multimodal projector (mmproj-embeddinggemma-2-Q8_0.gguf). Set
+// CORTEXT_GEMMA2_MODEL_PATH, CORTEXT_GEMMA2_MMPROJ_PATH, or CORTEXT_MODEL_DIR
+// to override model resolution; when both CORTEXT_GEMMA2_MODEL_PATH and
+// CORTEXT_MODEL_DIR are unset, New automatically materializes both GGUF files
+// via MaterializeModel and passes their paths to the native during creation.
 func New(dbPath string, cfg *Config) (*Handle, error) {
 	if err := loadLibrary(); err != nil {
+		return nil, err
+	}
+
+	if err := checkConfigForNative(nativeConfigStructSize()); err != nil {
 		return nil, err
 	}
 
@@ -128,10 +131,6 @@ func New(dbPath string, cfg *Config) (*Handle, error) {
 		return nil, err
 	}
 	defer restore()
-
-	if err := checkConfigForNative(cfg, nativeIsEngineV5()); err != nil {
-		return nil, err
-	}
 
 	var nativeCfg nativeConfig
 	nativeCfg.StructSize = unsafe.Sizeof(nativeCfg)
@@ -149,15 +148,6 @@ func New(dbPath string, cfg *Config) (*Handle, error) {
 		}
 		if cfg.AffectInterrupt != nil {
 			nativeCfg.AffectInterrupt = boolToCInt(*cfg.AffectInterrupt)
-		}
-		if cfg.AffectRetrieval != nil {
-			nativeCfg.AffectRetrieval = boolToCInt(*cfg.AffectRetrieval)
-		}
-		if cfg.ReinforcementEnabled != nil {
-			nativeCfg.ReinforcementEnabled = boolToCInt(*cfg.ReinforcementEnabled)
-		}
-		if cfg.SequentialEdgesEnabled != nil {
-			nativeCfg.SequentialEdgesEnabled = boolToCInt(*cfg.SequentialEdgesEnabled)
 		}
 		if cfg.SignalFilterAudio != nil {
 			nativeCfg.SignalFilterAudioEnabled = boolToCInt(*cfg.SignalFilterAudio)
@@ -598,17 +588,30 @@ func makeNativeProcessOptions(options *ProcessOptions) (nativeProcessOptions, er
 	return native, nil
 }
 
-// checkConfigForNative rejects Config fields that a pre-v5 engine would read
-// from the wrong slot: its cortext_config still has procedural_enabled after
-// reinforcement_enabled, at the same struct size, so every later field is
-// shifted by one.
-func checkConfigForNative(cfg *Config, engineV5 bool) error {
-	if cfg == nil || engineV5 {
-		return nil
+// nativeConfigStructSize probes the loaded native library's full
+// cortext_config size using an oversized zero-initialized buffer so an
+// older/larger native (e.g. v2's 64-byte struct) cannot write past the
+// allocation.
+func nativeConfigStructSize() uintptr {
+	var probe struct {
+		cfg nativeConfig
+		_   [128]byte
 	}
-	if cfg.SequentialEdgesEnabled != nil || cfg.SignalFilterAudio != nil ||
-		cfg.SignalFilterImage != nil || cfg.SignalFilterText != nil {
-		return errors.New("native library predates engine v5: Config.SequentialEdgesEnabled and Config.SignalFilter* need an engine v5 native")
+	fnConfigInit(&probe.cfg)
+	return probe.cfg.StructSize
+}
+
+// checkConfigForNative rejects a loaded native whose cortext_config layout
+// does not match the v3 ABI (48 bytes on 64-bit). Older v1/v2 natives expect
+// a 64-byte struct with removed fields before signal_filter_*, so passing a
+// v3 struct would write past the struct end or read shifted fields.
+func checkConfigForNative(nativeSize uintptr) error {
+	want := unsafe.Sizeof(nativeConfig{})
+	if nativeSize != want {
+		return fmt.Errorf(
+			"incompatible native cortext_config ABI: native expects %d bytes, cortext.go/v3 uses %d bytes (load a v3.0.0+ native library)",
+			nativeSize, want,
+		)
 	}
 	return nil
 }
@@ -659,26 +662,126 @@ func decodeEmbeddingResult(payload []byte, err error) (EmbeddingResult, error) {
 	return out, nil
 }
 
-// ensureModelEnv validates CORTEXT_AIST_MODEL_PATH and CORTEXT_LI_MODEL_PATH
-// when the caller set them. Otherwise it leaves the env unset so the release
-// native embeds/assembles AIST and finds the late-interaction reranker beside
-// it (or linked into the library).
-//
-// On Windows the native CRT's getenv may not see os.Setenv alone, so an explicit
-// path is also pushed through the CRT putenv path (see setNativeEnv).
-func ensureModelEnv() (func(), error) {
-	for _, key := range []string{"CORTEXT_AIST_MODEL_PATH", "CORTEXT_LI_MODEL_PATH"} {
-		path := os.Getenv(key)
-		if path == "" {
-			continue
-		}
-		if st, err := os.Stat(path); err != nil || st.IsDir() {
-			return nil, fmt.Errorf("%s is missing or not a file: %s", key, path)
-		}
-		// Re-apply via CRT so Windows natives see the same value.
-		if err := setNativeEnv(key, path); err != nil {
-			return nil, err
+var createEnvMu sync.Mutex
+
+type savedEnv struct {
+	key string
+	val string
+	had bool
+}
+
+func restoreSavedEnvs(saved []savedEnv) {
+	for i := len(saved) - 1; i >= 0; i-- {
+		s := saved[i]
+		if s.had {
+			_ = setNativeEnv(s.key, s.val)
+		} else {
+			_ = unsetNativeEnv(s.key)
 		}
 	}
-	return func() {}, nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// ensureModelEnv validates CORTEXT_GEMMA2_MODEL_PATH, CORTEXT_GEMMA2_MMPROJ_PATH,
+// and CORTEXT_MODEL_DIR when set by the caller. When both
+// CORTEXT_GEMMA2_MODEL_PATH and CORTEXT_MODEL_DIR are unset, it automatically
+// materializes EmbeddingGemma-2 Q8_0 and its sibling mmproj into the model cache
+// and sets CORTEXT_GEMMA2_MODEL_PATH (plus CORTEXT_GEMMA2_MMPROJ_PATH when unset)
+// under createEnvMu until the returned restore function is called.
+//
+// On Windows the native CRT's getenv may not see os.Setenv alone, so effective
+// paths are pushed through the CRT putenv path (see setNativeEnv).
+func ensureModelEnv() (func(), error) {
+	createEnvMu.Lock()
+	attemptedMaterialize := false
+	for {
+		modelPath, hasModel := os.LookupEnv("CORTEXT_GEMMA2_MODEL_PATH")
+		mmprojPath, hasMmproj := os.LookupEnv("CORTEXT_GEMMA2_MMPROJ_PATH")
+		modelDir, hasDir := os.LookupEnv("CORTEXT_MODEL_DIR")
+
+		if modelPath != "" {
+			if st, err := os.Stat(modelPath); err != nil || st.IsDir() {
+				createEnvMu.Unlock()
+				return nil, fmt.Errorf("CORTEXT_GEMMA2_MODEL_PATH is missing or not a file: %s", modelPath)
+			}
+		}
+		if mmprojPath != "" {
+			if st, err := os.Stat(mmprojPath); err != nil || st.IsDir() {
+				createEnvMu.Unlock()
+				return nil, fmt.Errorf("CORTEXT_GEMMA2_MMPROJ_PATH is missing or not a file: %s", mmprojPath)
+			}
+		}
+		if modelDir != "" {
+			if st, err := os.Stat(modelDir); err != nil || !st.IsDir() {
+				createEnvMu.Unlock()
+				return nil, fmt.Errorf("CORTEXT_MODEL_DIR is missing or not a directory: %s", modelDir)
+			}
+		}
+
+		var matModel, matMmproj string
+		if modelPath == "" && modelDir == "" {
+			cacheDir, err := modelCacheDir(":memory:")
+			if err != nil {
+				createEnvMu.Unlock()
+				return nil, err
+			}
+			if paths, ok := cachedMaterialized(cacheDir); ok {
+				matModel = paths.modelPath
+				matMmproj = paths.mmprojPath
+			} else if !attemptedMaterialize {
+				attemptedMaterialize = true
+				createEnvMu.Unlock()
+				if _, err := materializeModelPaths(":memory:"); err != nil {
+					return nil, err
+				}
+				createEnvMu.Lock()
+				continue
+			} else {
+				createEnvMu.Unlock()
+				return nil, errors.New("materialized EmbeddingGemma-2 model files disappeared from cache")
+			}
+		}
+
+		saved := []savedEnv{
+			{key: "CORTEXT_GEMMA2_MODEL_PATH", val: modelPath, had: hasModel},
+			{key: "CORTEXT_GEMMA2_MMPROJ_PATH", val: mmprojPath, had: hasMmproj},
+			{key: "CORTEXT_MODEL_DIR", val: modelDir, had: hasDir},
+		}
+		desired := []struct {
+			key string
+			val string
+		}{
+			{"CORTEXT_GEMMA2_MODEL_PATH", firstNonEmpty(modelPath, matModel)},
+			{"CORTEXT_GEMMA2_MMPROJ_PATH", firstNonEmpty(mmprojPath, matMmproj)},
+			{"CORTEXT_MODEL_DIR", modelDir},
+		}
+
+		for _, item := range desired {
+			var err error
+			if item.val != "" {
+				err = setNativeEnv(item.key, item.val)
+			} else {
+				err = unsetNativeEnv(item.key)
+			}
+			if err != nil {
+				restoreSavedEnvs(saved)
+				createEnvMu.Unlock()
+				return nil, err
+			}
+		}
+
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				restoreSavedEnvs(saved)
+				createEnvMu.Unlock()
+			})
+		}, nil
+	}
 }

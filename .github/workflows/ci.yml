@@ -31,16 +31,30 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Cache Cortext assets and models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/cortext-asset-cache
+            ${{ runner.temp }}/cortext-model-cache
+          key: cortext-assets-${{ runner.os }}-${{ hashFiles('version.go') }}
+
       - name: Go test (CGO disabled)
         shell: bash
         env:
           CGO_ENABLED: "0"
-          # The pinned engine is v5: engine-v5 tests must run, never skip.
+          # The pinned engine is v3.0.0: engine tests must run, never skip.
           CORTEXT_REQUIRE_ENGINE_V5: "1"
+          CORTEXT_ASSET_CACHE_DIR: ${{ runner.temp }}/cortext-asset-cache
+          CORTEXT_MODEL_CACHE_DIR: ${{ runner.temp }}/cortext-model-cache
         run: |
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            export CORTEXT_GEMMA2_GPU_LAYERS=0
+          fi
           go version
           go mod verify
-          # First run downloads augmem/cortext release assets into the runner cache dir.
+          go vet ./...
+          # First run downloads augmem/cortext.cpp release assets into the runner cache dir.
           go test ./... -count=1 -v -timeout 20m
 
   goreleaser-check:

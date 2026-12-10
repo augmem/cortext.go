@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-10
+
+Requires engine v3.0.0 (augmem/cortext.cpp `v3.0.0`, EmbeddingGemma-2): the
+`cortext_config` C ABI and model layout changed, so this release follows the
+engine major version.
+
+### Changed
+
+- **Module path is now `github.com/augmem/cortext.go/v3`** (Go's major-version
+  rule). Update imports from `github.com/augmem/cortext.go/v2`.
+- `AssetsVersion` and `ModuleVersion` are `3.0.0`: the default download is
+  `cortext-assets-3.0.0.tar.gz` (5 shipping native targets: `linux-aarch64`,
+  `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`, plus
+  sharded EmbeddingGemma-2 Q8_0 and `mmproj` weights under schema
+  `augmem.cortext.models.v2`).
+- Default embedding dimension is now **512** (EmbeddingGemma-2).
+- `New` probes the loaded native library's `cortext_config` struct size
+  (48 bytes on 64-bit) using a safe probe buffer so mismatched older natives
+  fail cleanly instead of writing past struct end.
+- `MaterializeModel` reassembles and verifies both
+  `embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf` and sibling
+  `embeddinggemma-2-GGUF/mmproj-embeddinggemma-2-Q8_0.gguf` (checking chunk
+  and final sizes + SHA-256s), checks both files on cache hits, and uses the
+  user cache directory for `":memory:"` instead of writing into cwd.
+- `New` automatically materializes EmbeddingGemma-2 + `mmproj` when both
+  `CORTEXT_GEMMA2_MODEL_PATH` and `CORTEXT_MODEL_DIR` are unset, setting
+  `CORTEXT_GEMMA2_MODEL_PATH` (and `CORTEXT_GEMMA2_MMPROJ_PATH` when unset)
+  under a mutex around creation and restoring the prior environment afterward.
+
+### Breaking
+
+- `Config.AffectRetrieval`, `Config.ReinforcementEnabled`, and
+  `Config.SequentialEdgesEnabled` removed, along with their C fields in
+  `cortext_config` (64B → 48B on 64-bit).
+- Native shared libraries no longer embed model weights; AIST and
+  late-interaction reranker env vars (`CORTEXT_AIST_MODEL_PATH`,
+  `CORTEXT_LI_MODEL_PATH`) and `vocab.txt` handling are replaced by
+  `CORTEXT_GEMMA2_MODEL_PATH`, `CORTEXT_GEMMA2_MMPROJ_PATH`, and
+  `CORTEXT_MODEL_DIR`.
+- JSON responses from engine v3.0.0 drop `output.threshold` and memory fields
+  `mismatch`, `surprise`, `rarity`, `drift`, `contradiction`, `utility`,
+  `periphery`, `coverage`, `valence`, and `threshold_t` (`relevance`,
+  `salience`, `arousal`, and `composite_score` remain).
+- Dropped `windows-aarch64` from the shipping native targets.
+
 ## [2.0.0] - 2026-10-20
 
 Requires engine v2.0.0 (augmem/cortext.cpp `v2.0.0`, engine v5): the C ABI
@@ -106,7 +151,8 @@ changed, so this release follows the engine major version.
 - `scripts/build_native.py` and `scripts/shard_model.py` for refreshing artifacts
 - GitHub Actions CI and GoReleaser release workflow
 
-[Unreleased]: https://github.com/augmem/cortext.go/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/augmem/cortext.go/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/augmem/cortext.go/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/augmem/cortext.go/compare/v1.2.4...v2.0.0
 [1.2.4]: https://github.com/augmem/cortext.go/releases/tag/v1.2.4
 [1.2.2]: https://github.com/augmem/cortext.go/compare/v1.2.2...v1.2.4

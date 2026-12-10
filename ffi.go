@@ -15,9 +15,6 @@ type nativeConfig struct {
 	Sensitivity              float64
 	Stability                float64
 	AffectInterrupt          int32
-	AffectRetrieval          int32
-	ReinforcementEnabled     int32
-	SequentialEdgesEnabled   int32
 	SignalFilterAudioEnabled int32
 	SignalFilterImageEnabled int32
 	SignalFilterTextEnabled  int32
@@ -55,21 +52,21 @@ var (
 	fnConfigInit             func(*nativeConfig)
 	fnCreateWithConfig       func(*nativeConfig, string) uintptr
 	fnFree                   func(uintptr)
-	fnProcessTextJSONOpts    func(uintptr, string, string, *nativeProcessOptions) uintptr
-	fnProcessTextMediaOpts   func(uintptr, string, string, *nativeMedia, *nativeProcessOptions) uintptr
-	fnEmbedTextJSON          func(uintptr, string) uintptr
-	fnProcessAudioJSONOpts   func(uintptr, *float32, uintptr, string, *nativeProcessOptions) uintptr
-	fnProcessAudioMediaOpts  func(uintptr, *float32, uintptr, string, *nativeMedia, *nativeProcessOptions) uintptr
-	fnEmbedAudioJSON         func(uintptr, *float32, uintptr) uintptr
-	fnProcessImageJSONOpts   func(uintptr, *byte, int32, int32, int32, string, *nativeProcessOptions) uintptr
-	fnProcessImageMediaOpts  func(uintptr, *byte, int32, int32, int32, string, *nativeMedia, *nativeProcessOptions) uintptr
-	fnEmbedImageJSON         func(uintptr, *byte, int32, int32, int32) uintptr
-	fnConsolidateJSON        func(uintptr) uintptr
+	fnProcessTextJSONOpts    func(uintptr, string, string, *nativeProcessOptions) *byte
+	fnProcessTextMediaOpts   func(uintptr, string, string, *nativeMedia, *nativeProcessOptions) *byte
+	fnEmbedTextJSON          func(uintptr, string) *byte
+	fnProcessAudioJSONOpts   func(uintptr, *float32, uintptr, string, *nativeProcessOptions) *byte
+	fnProcessAudioMediaOpts  func(uintptr, *float32, uintptr, string, *nativeMedia, *nativeProcessOptions) *byte
+	fnEmbedAudioJSON         func(uintptr, *float32, uintptr) *byte
+	fnProcessImageJSONOpts   func(uintptr, *byte, int32, int32, int32, string, *nativeProcessOptions) *byte
+	fnProcessImageMediaOpts  func(uintptr, *byte, int32, int32, int32, string, *nativeMedia, *nativeProcessOptions) *byte
+	fnEmbedImageJSON         func(uintptr, *byte, int32, int32, int32) *byte
+	fnConsolidateJSON        func(uintptr) *byte
 	fnFlush                  func(uintptr) int32
 	fnReset                  func(uintptr) int32
 	fnVersion                func() string
 	fnLastError              func() string
-	fnStringFree             func(uintptr)
+	fnStringFree             func(*byte)
 	fnProcessJSONOptionsInit func(*nativeProcessOptions)
 )
 
@@ -122,14 +119,14 @@ func registerOptionalProcessTextMedia(register func()) (available bool) {
 	return true
 }
 
-func goStringFromC(ptr uintptr) string {
-	if ptr == 0 {
+func goStringFromC(ptr *byte) string {
+	if ptr == nil {
 		return ""
 	}
 	// Walk null-terminated C string without depending on purego internals.
 	var n int
 	for {
-		if *(*byte)(unsafe.Pointer(ptr + uintptr(n))) == 0 {
+		if *(*byte)(unsafe.Add(unsafe.Pointer(ptr), n)) == 0 {
 			break
 		}
 		n++
@@ -140,12 +137,12 @@ func goStringFromC(ptr uintptr) string {
 	if n == 0 {
 		return ""
 	}
-	b := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), n)
+	b := unsafe.Slice(ptr, n)
 	return string(b)
 }
 
-func takeJSONString(ptr uintptr) ([]byte, error) {
-	if ptr == 0 {
+func takeJSONString(ptr *byte) ([]byte, error) {
+	if ptr == nil {
 		return nil, lastError()
 	}
 	defer fnStringFree(ptr)

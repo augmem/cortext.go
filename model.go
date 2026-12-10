@@ -13,9 +13,8 @@ import (
 )
 
 const (
-	modelAssetName   = "AIST-87M-GGUF/AIST-87M_q8_0.gguf"
-	vocabAssetName   = "mdbr-leaf-ir/vocab.txt"
-	liModelAssetName = "AIST-87M-GGUF/AIST-87M-LI.gguf"
+	modelAssetName  = "embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf"
+	mmprojAssetName = "embeddinggemma-2-GGUF/mmproj-embeddinggemma-2-Q8_0.gguf"
 )
 
 type modelManifest struct {
@@ -26,6 +25,7 @@ type modelManifest struct {
 
 type modelAsset struct {
 	Filename string       `json:"filename"`
+	Role     string       `json:"role,omitempty"`
 	SHA256   string       `json:"sha256"`
 	Size     int64        `json:"size,omitempty"`
 	Chunks   []modelChunk `json:"chunks,omitempty"`
@@ -33,115 +33,133 @@ type modelAsset struct {
 
 type modelChunk struct {
 	Filename string `json:"filename"`
+	Size     int64  `json:"size,omitempty"`
 	SHA256   string `json:"sha256"`
+}
+
+type materializedPaths struct {
+	modelPath  string
+	mmprojPath string
 }
 
 var (
 	materializeMu    sync.Mutex
-	materializedOnce sync.Map // cacheDir -> model path
+	materializedOnce sync.Map // cacheDir -> materializedPaths
 )
 
-// MaterializeModel reassembles AIST model chunks from the release asset tree
-// into a local cache and returns the full .gguf path. When the manifest
-// declares the late-interaction reranker (AIST-87M-LI.gguf, required by v5
-// engines), it is checksummed and placed beside the AIST file, where the
-// engine looks for it unless CORTEXT_LI_MODEL_PATH is set.
+// MaterializeModel reassembles EmbeddingGemma-2 Q8_0 (embeddinggemma-2-Q8_0.gguf)
+// and its sibling multimodal projector (mmproj-embeddinggemma-2-Q8_0.gguf) from
+// the release asset tree (models/manifest.json, schema augmem.cortext.models.v2)
+// into a local cache and returns the full backbone .gguf path.
 //
-// Release natives embed AIST and assemble it inside the library on first create.
-// Call MaterializeModel only when an external filesystem GGUF is required.
+// Release natives from v3.0.0 on do not embed weights; New calls MaterializeModel
+// automatically when CORTEXT_GEMMA2_MODEL_PATH and CORTEXT_MODEL_DIR are both
+// unset.
 //
 // Chunks always come from EnsureAssets() (augmem/cortext.cpp release tarball).
 //
 // Cache location (first match wins):
 //  1. CORTEXT_MODEL_CACHE_DIR
-//  2. sibling of dbPath: <dir(dbPath)>/.cortext-assets  (":memory:" → cwd)
-//  3. user cache under augmem/cortext/models
+//  2. sibling of dbPath: <dir(dbPath)>/.cortext-assets (when dbPath is a file path)
+//  3. user cache under augmem/cortext/models (for ":memory:" or empty dbPath)
 func MaterializeModel(dbPath string) (string, error) {
-	cacheDir, err := modelCacheDir(dbPath)
+	paths, err := materializeModelPaths(dbPath)
 	if err != nil {
 		return "", err
 	}
-	if path, ok := cachedMaterialized(cacheDir); ok {
-		return path, nil
+	return paths.modelPath, nil
+}
+
+func materializeModelPaths(dbPath string) (materializedPaths, error) {
+	cacheDir, err := modelCacheDir(dbPath)
+	if err != nil {
+		return materializedPaths{}, err
+	}
+	if paths, ok := cachedMaterialized(cacheDir); ok {
+		return paths, nil
 	}
 
 	materializeMu.Lock()
 	defer materializeMu.Unlock()
 
-	if path, ok := cachedMaterialized(cacheDir); ok {
-		return path, nil
+	if paths, ok := cachedMaterialized(cacheDir); ok {
+		return paths, nil
 	}
 
 	root, err := EnsureAssets()
 	if err != nil {
-		return "", err
+		return materializedPaths{}, err
 	}
 	modelsRoot := modelsRootFromAssets(root)
 
-	path, err := materializeModelLocked(cacheDir, modelsRoot)
+	paths, err := materializeModelLocked(cacheDir, modelsRoot)
 	if err != nil {
-		return "", err
+		return materializedPaths{}, err
 	}
-	materializedOnce.Store(cacheDir, path)
-	return path, nil
+	materializedOnce.Store(cacheDir, paths)
+	return paths, nil
 }
 
-func cachedMaterialized(cacheDir string) (string, bool) {
+func cachedMaterialized(cacheDir string) (materializedPaths, bool) {
 	v, ok := materializedOnce.Load(cacheDir)
 	if !ok {
-		return "", false
+		return materializedPaths{}, false
 	}
-	path, ok := v.(string)
-	if !ok || path == "" {
-		return "", false
-	}
-	if st, err := os.Stat(path); err != nil || st.IsDir() {
+	paths, ok := v.(materializedPaths)
+	if !ok || paths.modelPath == "" || paths.mmprojPath == "" {
 		materializedOnce.Delete(cacheDir)
-		return "", false
+		return materializedPaths{}, false
 	}
-	return path, true
-}
-
-func materializeModelLocked(cacheDir, modelsRoot string) (string, error) {
-	manifest, err := loadModelManifest(modelsRoot)
-	if err != nil {
-		return "", err
-	}
-	asset, err := findModelAsset(manifest, modelAssetName)
-	if err != nil {
-		return "", err
-	}
-	if err := ensureVocabInCache(cacheDir, modelsRoot, manifest); err != nil {
-		return "", err
-	}
-	modelPath, err := materializeAsset(cacheDir, modelsRoot, asset)
-	if err != nil {
-		return "", err
-	}
-	// Engines from v5 on require the late-interaction reranker whenever AIST
-	// resolves, and look for it beside the AIST file. Manifests that predate
-	// it (and their engines) do not declare it.
-	if li, err := findModelAsset(manifest, liModelAssetName); err == nil {
-		if _, err := materializeAsset(cacheDir, modelsRoot, li); err != nil {
-			return "", err
+	for _, p := range []string{paths.modelPath, paths.mmprojPath} {
+		if st, err := os.Stat(p); err != nil || st.IsDir() {
+			materializedOnce.Delete(cacheDir)
+			return materializedPaths{}, false
 		}
 	}
-	return modelPath, nil
+	return paths, true
+}
+
+func materializeModelLocked(cacheDir, modelsRoot string) (materializedPaths, error) {
+	manifest, err := loadModelManifest(modelsRoot)
+	if err != nil {
+		return materializedPaths{}, err
+	}
+	modelAsset, err := findModelAsset(manifest, modelAssetName)
+	if err != nil {
+		return materializedPaths{}, err
+	}
+	mmprojAsset, err := findModelAsset(manifest, mmprojAssetName)
+	if err != nil {
+		return materializedPaths{}, err
+	}
+	modelPath, err := materializeAsset(cacheDir, modelsRoot, modelAsset)
+	if err != nil {
+		return materializedPaths{}, err
+	}
+	mmprojPath, err := materializeAsset(cacheDir, modelsRoot, mmprojAsset)
+	if err != nil {
+		return materializedPaths{}, err
+	}
+	return materializedPaths{
+		modelPath:  modelPath,
+		mmprojPath: mmprojPath,
+	}, nil
 }
 
 // materializeAsset installs one manifest asset under cacheDir and returns its
-// path. The source is the assembled file in modelsRoot when its SHA-256
-// matches, otherwise its declared chunks, each checksummed and reassembled.
+// path. The source is the assembled file in modelsRoot when its size and SHA-256
+// match, otherwise its declared chunks, each size- and checksum-verified and
+// reassembled atomically.
 func materializeAsset(cacheDir, modelsRoot string, asset *modelAsset) (string, error) {
 	dest := filepath.Join(cacheDir, filepath.FromSlash(asset.Filename))
-	if ok, _ := fileHasSHA256(dest, asset.SHA256); ok {
+	if ok, _ := fileMatchesSpec(dest, asset.Size, asset.SHA256); ok {
 		return dest, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return "", err
 	}
 	assembled := filepath.Join(modelsRoot, filepath.FromSlash(asset.Filename))
-	useAssembled, _ := fileHasSHA256(assembled, asset.SHA256)
+	useAssembled, _ := fileMatchesSpec(assembled, asset.Size, asset.SHA256)
 	if !useAssembled && len(asset.Chunks) == 0 {
 		return "", fmt.Errorf("cortext model asset %s is missing and has no chunks declared", asset.Filename)
 	}
@@ -158,26 +176,49 @@ func materializeAsset(cacheDir, modelsRoot string, asset *modelAsset) (string, e
 
 	hasher := sha256.New()
 	writer := io.MultiWriter(tmp, hasher)
+	var written int64
 	if useAssembled {
-		if err := copyFile(writer, assembled); err != nil {
+		n, err := copyFileCount(writer, assembled)
+		if err != nil {
 			return "", fmt.Errorf("read model asset %s: %w", asset.Filename, err)
 		}
+		written = n
 	} else {
 		for _, chunk := range asset.Chunks {
 			chunkPath := filepath.Join(modelsRoot, filepath.FromSlash(chunk.Filename))
-			if ok, actual := fileHasSHA256(chunkPath, chunk.SHA256); !ok {
-				if actual == "" {
+			st, err := os.Stat(chunkPath)
+			if err != nil {
+				if os.IsNotExist(err) {
 					return "", fmt.Errorf("cortext model chunk missing: %s", chunk.Filename)
 				}
-				return "", fmt.Errorf("cortext model chunk checksum mismatch: %s (got %s)", chunk.Filename, actual)
+				return "", fmt.Errorf("stat model chunk %s: %w", chunk.Filename, err)
 			}
-			if err := copyFile(writer, chunkPath); err != nil {
+			if st.IsDir() {
+				return "", fmt.Errorf("cortext model chunk is a directory: %s", chunk.Filename)
+			}
+			if chunk.Size > 0 && st.Size() != chunk.Size {
+				return "", fmt.Errorf("cortext model chunk size mismatch: %s (got %d want %d)", chunk.Filename, st.Size(), chunk.Size)
+			}
+			chunkHasher := sha256.New()
+			n, err := copyFileCount(io.MultiWriter(writer, chunkHasher), chunkPath)
+			if err != nil {
 				return "", fmt.Errorf("read model chunk %s: %w", chunk.Filename, err)
 			}
+			if chunk.Size > 0 && n != chunk.Size {
+				return "", fmt.Errorf("cortext model chunk size mismatch: %s (got %d want %d)", chunk.Filename, n, chunk.Size)
+			}
+			chunkSum := hex.EncodeToString(chunkHasher.Sum(nil))
+			if chunkSum != chunk.SHA256 {
+				return "", fmt.Errorf("cortext model chunk checksum mismatch: %s (got %s want %s)", chunk.Filename, chunkSum, chunk.SHA256)
+			}
+			written += n
 		}
 	}
 	if err := tmp.Close(); err != nil {
 		return "", err
+	}
+	if asset.Size > 0 && written != asset.Size {
+		return "", fmt.Errorf("cortext model %s size mismatch: got %d want %d", asset.Filename, written, asset.Size)
 	}
 	actual := hex.EncodeToString(hasher.Sum(nil))
 	if actual != asset.SHA256 {
@@ -190,28 +231,6 @@ func materializeAsset(cacheDir, modelsRoot string, asset *modelAsset) (string, e
 		_ = os.Remove(tmpPath)
 	}
 	return dest, nil
-}
-
-func ensureVocabInCache(cacheDir, modelsRoot string, manifest *modelManifest) error {
-	asset, err := findModelAsset(manifest, vocabAssetName)
-	if err != nil {
-		return err
-	}
-	dest := filepath.Join(cacheDir, filepath.FromSlash(vocabAssetName))
-	if ok, _ := fileHasSHA256(dest, asset.SHA256); ok {
-		return nil
-	}
-	src := filepath.Join(modelsRoot, filepath.FromSlash(vocabAssetName))
-	if ok, actual := fileHasSHA256(src, asset.SHA256); !ok {
-		if actual == "" {
-			return fmt.Errorf("cortext vocab asset missing: %s", vocabAssetName)
-		}
-		return fmt.Errorf("cortext vocab checksum mismatch: %s", vocabAssetName)
-	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
-	}
-	return copyPath(src, dest)
 }
 
 func loadModelManifest(modelsRoot string) (*modelManifest, error) {
@@ -246,11 +265,10 @@ func modelCacheDir(dbPath string) (string, error) {
 			return filepath.Join(filepath.Dir(abs), ".cortext-assets"), nil
 		}
 	}
-	cwd, err := os.Getwd()
-	if err == nil {
-		return filepath.Join(cwd, ".cortext-assets"), nil
+	if dir, err := defaultUserModelCache(); err == nil {
+		return dir, nil
 	}
-	return defaultUserModelCache()
+	return filepath.Join(os.TempDir(), "augmem", "cortext", "models"), nil
 }
 
 func defaultUserModelCache() (string, error) {
@@ -276,6 +294,17 @@ func defaultUserModelCache() (string, error) {
 	}
 }
 
+func fileMatchesSpec(path string, wantSize int64, wantSHA string) (bool, string) {
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return false, ""
+	}
+	if wantSize > 0 && st.Size() != wantSize {
+		return false, ""
+	}
+	return fileHasSHA256(path, wantSHA)
+}
+
 func fileHasSHA256(path, want string) (bool, string) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -290,14 +319,13 @@ func fileHasSHA256(path, want string) (bool, string) {
 	return got == want, got
 }
 
-func copyFile(w io.Writer, path string) error {
+func copyFileCount(w io.Writer, path string) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer f.Close()
-	_, err = io.Copy(w, f)
-	return err
+	return io.Copy(w, f)
 }
 
 func copyPath(src, dst string) error {

@@ -111,6 +111,33 @@ func recalls(t *testing.T, memories []map[string]any, needle string) bool {
 	return false
 }
 
+func TestNativeConfigLayoutMatchesCAPI(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("offsets below are the 64-bit C layout")
+	}
+	var native nativeConfig
+	cases := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"struct_size", unsafe.Offsetof(native.StructSize), 0},
+		{"focus", unsafe.Offsetof(native.Focus), 8},
+		{"sensitivity", unsafe.Offsetof(native.Sensitivity), 16},
+		{"stability", unsafe.Offsetof(native.Stability), 24},
+		{"affect_interrupt", unsafe.Offsetof(native.AffectInterrupt), 32},
+		{"signal_filter_audio_enabled", unsafe.Offsetof(native.SignalFilterAudioEnabled), 36},
+		{"signal_filter_image_enabled", unsafe.Offsetof(native.SignalFilterImageEnabled), 40},
+		{"signal_filter_text_enabled", unsafe.Offsetof(native.SignalFilterTextEnabled), 44},
+		{"sizeof", unsafe.Sizeof(native), 48},
+	}
+	for _, c := range cases {
+		if c.got != c.want {
+			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
+		}
+	}
+}
+
 func TestNativeProcessOptionsLayoutMatchesCAPI(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("offsets below are the 64-bit C layout")
@@ -135,6 +162,9 @@ func TestNativeProcessOptionsLayoutMatchesCAPI(t *testing.T) {
 }
 
 func TestProcessOptionsCarryTheReferenceTime(t *testing.T) {
+	if testing.Short() && os.Getenv("CORTEXT_ASSETS_DIR") == "" && os.Getenv("CORTEXT_LIBRARY_PATH") == "" {
+		t.Skip("skipping network asset download in short mode")
+	}
 	ResetLibraryForTest()
 	t.Cleanup(ResetLibraryForTest)
 	if err := LoadLibrary(); err != nil {
@@ -234,22 +264,36 @@ func TestProcessOptionsFallBackToTheLegacyRetentionLayout(t *testing.T) {
 	}
 }
 
-func TestConfigRejectsShiftedFieldsOnPreV5Engines(t *testing.T) {
-	if err := checkConfigForNative(&Config{Focus: Ptr(0.3), ReinforcementEnabled: Ptr(false)}, false); err != nil {
-		t.Fatalf("fields laid out alike in both engines rejected: %v", err)
+func TestConfigRejectsIncompatibleNativeABI(t *testing.T) {
+	want := unsafe.Sizeof(nativeConfig{})
+	if err := checkConfigForNative(want); err != nil {
+		t.Fatalf("v3 struct size %d rejected: %v", want, err)
 	}
-	for name, cfg := range map[string]*Config{
-		"SequentialEdgesEnabled": {SequentialEdgesEnabled: Ptr(false)},
-		"SignalFilterAudio":      {SignalFilterAudio: Ptr(false)},
-		"SignalFilterImage":      {SignalFilterImage: Ptr(false)},
-		"SignalFilterText":       {SignalFilterText: Ptr(false)},
-	} {
-		if err := checkConfigForNative(cfg, false); err == nil {
-			t.Errorf("%s accepted on a pre-v5 engine", name)
+	for _, bad := range []uintptr{0, 32, 64} {
+		err := checkConfigForNative(bad)
+		if err == nil || !strings.Contains(err.Error(), "incompatible native cortext_config ABI") {
+			t.Errorf("checkConfigForNative(%d) = %v, want ABI mismatch error", bad, err)
 		}
-		if err := checkConfigForNative(cfg, true); err != nil {
-			t.Errorf("%s rejected on engine v5: %v", name, err)
+	}
+
+	// Simulate an older v2 native whose cortext_config_init writes a 64-byte
+	// struct when struct_size == 0. nativeConfigStructSize must absorb the
+	// extra bytes in its probe buffer and report 64 cleanly.
+	previous := fnConfigInit
+	t.Cleanup(func() { fnConfigInit = previous })
+	fnConfigInit = func(cfg *nativeConfig) {
+		raw := unsafe.Slice((*byte)(unsafe.Pointer(cfg)), 64)
+		for i := range raw {
+			raw[i] = 0x5a
 		}
+		cfg.StructSize = 64
+	}
+	gotSize := nativeConfigStructSize()
+	if gotSize != 64 {
+		t.Fatalf("nativeConfigStructSize() = %d, want 64", gotSize)
+	}
+	if err := checkConfigForNative(gotSize); err == nil {
+		t.Fatal("64-byte older native ABI was accepted")
 	}
 }
 
@@ -373,7 +417,9 @@ func TestProcessTextWithMediaStoresCallerPayload(t *testing.T) {
 func TestStandingMemoryHoldsDirectivesApart(t *testing.T) {
 	engine := openLocalEngine(t, "standing.db")
 	durable := &ProcessOptions{Retention: RetentionDurable}
-	if _, err := engine.ProcessTextWithOptions("Always answer with the departure pier.", "chat/rules", durable); err != nil {
+	if _, err := engine.ProcessTextWithOptions(
+		"From now on, always respond in concise bullet points and include exact version numbers when I ask about software libraries.",
+		"chat/rules", durable); err != nil {
 		t.Fatalf("ProcessText: %v", err)
 	}
 	if _, err := engine.ProcessTextWithOptions("The ferry to the island leaves at 9 from pier four.", "chat/ferry", durable); err != nil {
@@ -385,8 +431,9 @@ func TestStandingMemoryHoldsDirectivesApart(t *testing.T) {
 		t.Fatalf("query: %v", err)
 	}
 	standing := packetMemories(t, ctx, "standing_memory")
-	if !recalls(t, standing, "Always answer with the departure pier") {
-		t.Fatal("standing directive missing from standing_memory")
+	if !recalls(t, standing, "always respond in concise bullet points") {
+		t.Fatalf("standing directive missing from standing_memory (got %d standing, %d retrieved, %d working)",
+			len(standing), len(packetMemories(t, ctx, "retrieved_memory")), len(packetMemories(t, ctx, "working_memory")))
 	}
 	// standing_memory holds only directives; the fact stays in the ranking.
 	if recalls(t, standing, "leaves at 9 from pier four") {
@@ -397,54 +444,119 @@ func TestStandingMemoryHoldsDirectivesApart(t *testing.T) {
 	}
 }
 
-func TestMaterializeModelPlacesLateInteractionBesideAIST(t *testing.T) {
+func TestMaterializeModelPlacesMmprojBesideGemma2(t *testing.T) {
 	modelsRoot := localModelsRoot(t)
 	manifest, err := loadModelManifest(modelsRoot)
 	if err != nil {
 		t.Fatalf("manifest: %v", err)
 	}
-	li, err := findModelAsset(manifest, liModelAssetName)
+	mmproj, err := findModelAsset(manifest, mmprojAssetName)
 	if err != nil {
-		skipUnlessV5Required(t, "models tree predates the LI reranker: %v", err)
+		t.Fatalf("manifest missing %s: %v", mmprojAssetName, err)
 	}
 	cache := t.TempDir()
-	model, err := materializeModelLocked(cache, modelsRoot)
+	paths, err := materializeModelLocked(cache, modelsRoot)
 	if err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
-	beside := filepath.Join(filepath.Dir(model), "AIST-87M-LI.gguf")
-	if ok, got := fileHasSHA256(beside, li.SHA256); !ok {
-		t.Fatalf("LI model beside AIST at %s: sha256 %q, want %s", beside, got, li.SHA256)
+	beside := filepath.Join(filepath.Dir(paths.modelPath), "mmproj-embeddinggemma-2-Q8_0.gguf")
+	if paths.mmprojPath != beside {
+		t.Fatalf("mmproj path = %s, want %s", paths.mmprojPath, beside)
+	}
+	if ok, got := fileMatchesSpec(beside, mmproj.Size, mmproj.SHA256); !ok {
+		t.Fatalf("mmproj beside Gemma2 at %s: sha256 %q, want %s (size %d)", beside, got, mmproj.SHA256, mmproj.Size)
 	}
 }
 
-func TestModelEnvRejectsMissingLateInteractionPath(t *testing.T) {
-	t.Setenv("CORTEXT_AIST_MODEL_PATH", "")
-	t.Setenv("CORTEXT_LI_MODEL_PATH", filepath.Join(t.TempDir(), "missing-LI.gguf"))
-	if _, err := ensureModelEnv(); err == nil || !strings.Contains(err.Error(), "CORTEXT_LI_MODEL_PATH") {
-		t.Fatalf("ensureModelEnv error = %v, want CORTEXT_LI_MODEL_PATH error", err)
+func TestModelEnvRejectsMissingPaths(t *testing.T) {
+	tmpDir := t.TempDir()
+	dummyFile := filepath.Join(tmpDir, "dummy.gguf")
+	if err := os.WriteFile(dummyFile, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("write dummy file: %v", err)
 	}
+
+	t.Run("missing model path", func(t *testing.T) {
+		t.Setenv("CORTEXT_GEMMA2_MODEL_PATH", filepath.Join(tmpDir, "missing.gguf"))
+		t.Setenv("CORTEXT_GEMMA2_MMPROJ_PATH", "")
+		t.Setenv("CORTEXT_MODEL_DIR", "")
+		if _, err := ensureModelEnv(); err == nil || !strings.Contains(err.Error(), "CORTEXT_GEMMA2_MODEL_PATH") {
+			t.Fatalf("ensureModelEnv error = %v, want CORTEXT_GEMMA2_MODEL_PATH error", err)
+		}
+	})
+
+	t.Run("directory as model path", func(t *testing.T) {
+		t.Setenv("CORTEXT_GEMMA2_MODEL_PATH", tmpDir)
+		t.Setenv("CORTEXT_GEMMA2_MMPROJ_PATH", "")
+		t.Setenv("CORTEXT_MODEL_DIR", "")
+		if _, err := ensureModelEnv(); err == nil || !strings.Contains(err.Error(), "CORTEXT_GEMMA2_MODEL_PATH") {
+			t.Fatalf("ensureModelEnv error = %v, want CORTEXT_GEMMA2_MODEL_PATH error", err)
+		}
+	})
+
+	t.Run("missing mmproj path", func(t *testing.T) {
+		t.Setenv("CORTEXT_GEMMA2_MODEL_PATH", dummyFile)
+		t.Setenv("CORTEXT_GEMMA2_MMPROJ_PATH", filepath.Join(tmpDir, "missing-mmproj.gguf"))
+		t.Setenv("CORTEXT_MODEL_DIR", "")
+		if _, err := ensureModelEnv(); err == nil || !strings.Contains(err.Error(), "CORTEXT_GEMMA2_MMPROJ_PATH") {
+			t.Fatalf("ensureModelEnv error = %v, want CORTEXT_GEMMA2_MMPROJ_PATH error", err)
+		}
+	})
+
+	t.Run("missing model dir", func(t *testing.T) {
+		t.Setenv("CORTEXT_GEMMA2_MODEL_PATH", "")
+		t.Setenv("CORTEXT_GEMMA2_MMPROJ_PATH", "")
+		t.Setenv("CORTEXT_MODEL_DIR", filepath.Join(tmpDir, "missing-dir"))
+		if _, err := ensureModelEnv(); err == nil || !strings.Contains(err.Error(), "CORTEXT_MODEL_DIR") {
+			t.Fatalf("ensureModelEnv error = %v, want CORTEXT_MODEL_DIR error", err)
+		}
+	})
+
+	t.Run("file as model dir", func(t *testing.T) {
+		t.Setenv("CORTEXT_GEMMA2_MODEL_PATH", "")
+		t.Setenv("CORTEXT_GEMMA2_MMPROJ_PATH", "")
+		t.Setenv("CORTEXT_MODEL_DIR", dummyFile)
+		if _, err := ensureModelEnv(); err == nil || !strings.Contains(err.Error(), "CORTEXT_MODEL_DIR") {
+			t.Fatalf("ensureModelEnv error = %v, want CORTEXT_MODEL_DIR error", err)
+		}
+	})
 }
 
-func TestNewHonorsLateInteractionModelPath(t *testing.T) {
-	li := os.Getenv("CORTEXT_LI_MODEL_PATH")
-	if li == "" {
-		// Materialize the release reranker and point the engine at it.
-		modelsRoot := localModelsRoot(t)
-		model, err := materializeModelLocked(t.TempDir(), modelsRoot)
+func TestNewHonorsGemma2EnvOverrides(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping native engine test in short mode")
+	}
+	model := os.Getenv("CORTEXT_GEMMA2_MODEL_PATH")
+	mmproj := os.Getenv("CORTEXT_GEMMA2_MMPROJ_PATH")
+	if model == "" {
+		var err error
+		model, err = MaterializeModel(":memory:")
 		if err != nil {
-			t.Fatalf("materialize: %v", err)
+			t.Fatalf("MaterializeModel: %v", err)
 		}
-		li = filepath.Join(filepath.Dir(model), "AIST-87M-LI.gguf")
-		if _, err := os.Stat(li); err != nil {
-			skipUnlessV5Required(t, "models tree has no LI reranker: %v", err)
+	}
+	if mmproj == "" {
+		mmproj = filepath.Join(filepath.Dir(model), "mmproj-embeddinggemma-2-Q8_0.gguf")
+	}
+
+	t.Run("explicit model and mmproj paths", func(t *testing.T) {
+		t.Setenv("CORTEXT_GEMMA2_MODEL_PATH", model)
+		t.Setenv("CORTEXT_GEMMA2_MMPROJ_PATH", mmproj)
+		t.Setenv("CORTEXT_MODEL_DIR", "")
+		engine := openLocalEngine(t, "gemma2-explicit.db")
+		if _, err := engine.ProcessText("Bailey likes tennis balls.", "chat/main"); err != nil {
+			t.Fatalf("ProcessText with explicit paths: %v", err)
 		}
-		t.Setenv("CORTEXT_LI_MODEL_PATH", li)
-	}
-	engine := openLocalEngine(t, "li.db")
-	if _, err := engine.ProcessText("Bailey likes tennis balls.", "chat/main"); err != nil {
-		t.Fatalf("ProcessText with CORTEXT_LI_MODEL_PATH=%s: %v", li, err)
-	}
+	})
+
+	t.Run("model dir override", func(t *testing.T) {
+		t.Setenv("CORTEXT_GEMMA2_MODEL_PATH", "")
+		t.Setenv("CORTEXT_GEMMA2_MMPROJ_PATH", "")
+		t.Setenv("CORTEXT_MODEL_DIR", filepath.Dir(model))
+		engine := openLocalEngine(t, "gemma2-dir.db")
+		if _, err := engine.ProcessText("Bailey likes tennis balls.", "chat/main"); err != nil {
+			t.Fatalf("ProcessText with CORTEXT_MODEL_DIR=%s: %v", filepath.Dir(model), err)
+		}
+	})
 }
 
 // localModelsRoot resolves a models tree (manifest.json plus assembled files
@@ -463,7 +575,7 @@ func localModelsRoot(t *testing.T) string {
 		}
 		return modelsRootFromAssets(root)
 	}
-	for _, root := range []string{dir, filepath.Join(dir, "models")} {
+	for _, root := range []string{filepath.Join(dir, "models"), dir} {
 		if st, err := os.Stat(filepath.Join(root, "manifest.json")); err == nil && !st.IsDir() {
 			return root
 		}
